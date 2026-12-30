@@ -1,0 +1,307 @@
+diff --git a/docs/poetry_plugin.rst b/docs/poetry_plugin.rst
+index 9701a4a..ae14441 100644
+--- a/docs/poetry_plugin.rst
++++ b/docs/poetry_plugin.rst
+@@ -103,6 +103,27 @@ Namespaced commands like :bash:`poetry env info` can be specified with underscor
+ 
+ All poetry commands are supported in principle.
+ 
++Hook tasks can also reference the arguments and options passed to the hooked poetry
++command using ``${POETRY_ARGS_<NAME>}`` placeholders (uppercased, with ``-`` replaced
++by ``_``). Standard ``:-`` and ``:+`` parameter expansions are supported:
++
++.. code-block:: toml
++
++  [tool.poe.poetry_hooks]
++  post_install = "post-install --with=${POETRY_ARGS_WITH:-none}"
++
++  [tool.poe.tasks.post-install]
++  args = [{ name = "deps_group", options = ["--with"] }]
++  control.expr = "deps_group"
++
++    [[tool.poe.tasks.post-install.switch]]
++    case = "dev"
++    cmd = "pre-commit install"
++
++Multi-value options (such as repeating ``--with``) are joined with commas, boolean
++flags expand to ``"true"`` when set and are unset otherwise, and unset options or
++arguments expand to an empty string (or their ``:-`` fallback).
++
+ Known limitations
+ -----------------
+ 
+diff --git a/poethepoet/plugin.py b/poethepoet/plugin.py
+index 2427536..1f6c164 100644
+--- a/poethepoet/plugin.py
++++ b/poethepoet/plugin.py
+@@ -250,8 +250,10 @@ class PoetryPlugin(ApplicationPlugin):
+ 
+             import shlex
+ 
++            cli_args = _resolve_hook_cli_args(shlex.split(task), event.io)
++
+             task_status = PoeCommand.get_poe(application, event.io, poe_config)(
+-                cli_args=shlex.split(task), internal=True
++                cli_args=cli_args, internal=True
+             )
+ 
+             if task_status:
+@@ -306,6 +308,58 @@ class PoetryPlugin(ApplicationPlugin):
+         cleo.application.Application._run = _run
+ 
+ 
++def _extract_poetry_args(io: IO) -> dict[str, str]:
++    """
++    Build a mapping of ``POETRY_ARGS_*`` template variables from the active
++    cleo command's parsed arguments and options.
++    """
++    template_vars: dict[str, str] = {}
++    cli_input = io.input
++
++    for mapping in (
++        getattr(cli_input, "arguments", None),
++        getattr(cli_input, "options", None),
++    ):
++        if not mapping:
++            continue
++        for name, value in mapping.items():
++            if value is None or value is False:
++                continue
++            var_name = "POETRY_ARGS_" + name.upper().replace("-", "_")
++            if value is True:
++                template_vars[var_name] = "true"
++            elif isinstance(value, (list, tuple)):
++                if value:
++                    template_vars[var_name] = ",".join(str(item) for item in value)
++            else:
++                template_vars[var_name] = str(value)
++
++    return template_vars
++
++
++def _resolve_hook_cli_args(tokens: list[str], io: IO) -> list[str]:
++    """
++    Expand ``${POETRY_ARGS_*}`` template placeholders in tokenized hook CLI
++    arguments using the active poetry command's parsed arguments and options.
++    """
++    if not any("${POETRY_ARGS_" in token for token in tokens):
++        return tokens
++
++    from .helpers.parse import parse_template
++
++    template_vars = _extract_poetry_args(io)
++    resolved_tokens: list[str] = []
++    for token in tokens:
++        if "${POETRY_ARGS_" in token:
++            if resolved := parse_template(token, require_braces=True).resolve(
++                template_vars
++            ):
++                resolved_tokens.append(resolved)
++        else:
++            resolved_tokens.append(token)
++    return resolved_tokens
++
++
+ def _index_of_first_non_option(tokens: list[str]):
+     """
+     Find the index of the first token that doesn't start with `-`, and isn't directly
+diff --git a/tests/test_poetry_hooks_args.py b/tests/test_poetry_hooks_args.py
+new file mode 100644
+index 0000000..76d5d08
+--- /dev/null
++++ b/tests/test_poetry_hooks_args.py
+@@ -0,0 +1,194 @@
++from __future__ import annotations
++
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import pytest
++from cleo.io.inputs.argument import Argument
++from cleo.io.inputs.argv_input import ArgvInput
++from cleo.io.inputs.definition import Definition
++from cleo.io.inputs.option import Option
++from cleo.io.io import IO
++from cleo.io.outputs.buffered_output import BufferedOutput
++
++from poethepoet.plugin import PoeCommand, PoetryPlugin, _extract_poetry_args
++
++
++def _make_io(tokens: list[str], definition: Definition) -> IO:
++    """
++    Create a Cleo IO instance bound to the given tokens and definition.
++    """
++    cli_input = ArgvInput(tokens)
++    cli_input.bind(definition)
++    return IO(cli_input, BufferedOutput(), BufferedOutput())
++
++
++def _install_definition() -> Definition:
++    """
++    Return a minimal Cleo definition mirroring ``poetry install``.
++    """
++    return Definition(
++        [
++            Argument("command", is_list=False),
++            Option("with", flag=False, is_list=True),
++            Option("no-root", flag=True),
++            Option("only", flag=False, is_list=True),
++            Option("message", flag=False, is_list=False),
++        ]
++    )
++
++
++def _invoke_hook_handler(
++    monkeypatch: pytest.MonkeyPatch,
++    hooks: dict[str, str],
++    command_name: str,
++    tokens: list[str],
++    definition: Definition,
++    return_status: int = 0,
++) -> list[str]:
++    """
++    Invoke the poetry plugin event handler and return the cli_args passed to poe.
++    """
++    captured_args: list[str] = []
++
++    def fake_poe_runner(*, cli_args, internal=False):
++        assert internal is True
++        captured_args.extend(cli_args)
++        return return_status
++
++    monkeypatch.setattr(
++        PoeCommand, "get_poe", classmethod(lambda cls, app, io, cfg: fake_poe_runner)
++    )
++
++    plugin = PoetryPlugin()
++    handler = plugin._get_command_event_handler(hooks, MagicMock(), MagicMock())
++    event_io = _make_io(tokens, definition)
++    event = SimpleNamespace(command=SimpleNamespace(name=command_name), io=event_io)
++    handler(event, "console.terminate", MagicMock())
++    return captured_args
++
++
++def test_extract_poetry_args_normalizes_names_and_values():
++    """
++    Arguments and options are mapped to uppercase ``POETRY_ARGS_*`` keys.
++    """
++    event_io = _make_io(
++        ["install", "--with", "dev", "--with", "test", "--no-root", "--message", "hi"],
++        _install_definition(),
++    )
++    assert _extract_poetry_args(event_io) == {
++        "POETRY_ARGS_WITH": "dev,test",
++        "POETRY_ARGS_NO_ROOT": "true",
++        "POETRY_ARGS_MESSAGE": "hi",
++    }
++
++
++def test_hook_expands_single_option_arg(monkeypatch: pytest.MonkeyPatch):
++    """
++    A hook referencing ``${POETRY_ARGS_WITH}`` receives the passed group name.
++    """
++    args = _invoke_hook_handler(
++        monkeypatch,
++        {"install": "pre_commit_install --with=${POETRY_ARGS_WITH}"},
++        "install",
++        ["install", "--with", "dev"],
++        _install_definition(),
++    )
++    assert args == ["pre_commit_install", "--with=dev"]
++
++
++def test_hook_expands_multiple_values_as_comma_separated(
++    monkeypatch: pytest.MonkeyPatch,
++):
++    """
++    Repeated list options are joined with commas into a single argv token.
++    """
++    args = _invoke_hook_handler(
++        monkeypatch,
++        {"install": "post_install --with=${POETRY_ARGS_WITH}"},
++        "install",
++        ["install", "--with", "dev", "--with", "lint"],
++        _install_definition(),
++    )
++    assert args == ["post_install", "--with=dev,lint"]
++
++
++def test_hook_supports_default_and_alternate_expansions(
++    monkeypatch: pytest.MonkeyPatch,
++):
++    """
++    Unset options support ``:-`` defaults and set flags support ``:+`` expansions.
++    """
++    args_without_flag = _invoke_hook_handler(
++        monkeypatch,
++        {
++            "install": (
++                "post_install --with=${POETRY_ARGS_WITH:-none} "
++                "${POETRY_ARGS_NO_ROOT:+--skip-root}"
++            )
++        },
++        "install",
++        ["install"],
++        _install_definition(),
++    )
++    assert args_without_flag == ["post_install", "--with=none"]
++
++    args_with_flag = _invoke_hook_handler(
++        monkeypatch,
++        {
++            "install": (
++                "post_install --with=${POETRY_ARGS_WITH:-none} "
++                "${POETRY_ARGS_NO_ROOT:+--skip-root}"
++            )
++        },
++        "install",
++        ["install", "--no-root"],
++        _install_definition(),
++    )
++    assert args_with_flag == ["post_install", "--with=none", "--skip-root"]
++
++
++def test_hook_preserves_spaces_in_option_values_and_unrelated_vars(
++    monkeypatch: pytest.MonkeyPatch,
++):
++    """
++    Values containing spaces stay in one token and non-POETRY_ARGS vars pass through.
++    """
++    args = _invoke_hook_handler(
++        monkeypatch,
++        {"install": "notify --msg=${POETRY_ARGS_MESSAGE} ${OTHER_VAR}"},
++        "install",
++        ["install", "--message", "hello world"],
++        _install_definition(),
++    )
++    assert args == ["notify", "--msg=hello world", "${OTHER_VAR}"]
++
++
++def test_hook_without_placeholders_unchanged(monkeypatch: pytest.MonkeyPatch):
++    """
++    Hooks without ``POETRY_ARGS_*`` placeholders keep existing behavior.
++    """
++    args = _invoke_hook_handler(
++        monkeypatch,
++        {"install": "echo 'hello world'"},
++        "install",
++        ["install", "--with", "dev"],
++        _install_definition(),
++    )
++    assert args == ["echo", "hello world"]
++
++
++def test_hook_failed_task_exits_with_status(monkeypatch: pytest.MonkeyPatch):
++    """
++    Non-zero hook return status still raises SystemExit with that status.
++    """
++    with pytest.raises(SystemExit) as exc_info:
++        _invoke_hook_handler(
++            monkeypatch,
++            {"install": "post_install --with=${POETRY_ARGS_WITH}"},
++            "install",
++            ["install", "--with", "dev"],
++            _install_definition(),
++            return_status=3,
++        )
++    assert exc_info.value.code == 3
