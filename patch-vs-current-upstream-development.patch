@@ -1,0 +1,1446 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index e911899..85b797c 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -61,6 +61,14 @@ jobs:
+       matrix:
+         os: [Ubuntu, MacOS, Windows]
+         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
++        include:
++          # Exercise optional plugin imports on both POSIX and Windows.
++          - os: Ubuntu
++            python-version: "3.13"
++            extras: --extras poetry_plugin
++          - os: Windows
++            python-version: "3.13"
++            extras: --extras poetry_plugin
+     runs-on: ${{ matrix.os }}-latest
+ 
+     steps:
+@@ -80,7 +88,7 @@ jobs:
+           cache: poetry
+ 
+       - name: Install dependencies
+-        run: poetry --ansi install --without docs --without ci
++        run: poetry --ansi install --without docs --without ci ${{ matrix.extras }}
+ 
+       - name: Run tests
+         # Schema parity tests are excluded here — they're fast pure-Python
+diff --git a/docs/_static/partial-poe.json b/docs/_static/partial-poe.json
+index 97f8eb8..722d3e9 100644
+--- a/docs/_static/partial-poe.json
++++ b/docs/_static/partial-poe.json
+@@ -1168,6 +1168,15 @@
+       "required": ["parallel"],
+       "type": "object"
+     },
++    "poetry_hooks": {
++      "additionalProperties": {
++        "anyOf": [
++          { "pattern": "\\S", "type": "string" },
++          { "$ref": "#/definitions/ref_task" }
++        ]
++      },
++      "type": "object"
++    },
+     "ref_task": {
+       "additionalProperties": false,
+       "properties": {
+@@ -2389,9 +2398,8 @@
+       "type": "string"
+     },
+     "poetry_hooks": {
+-      "additionalProperties": { "type": "string" },
+-      "description": "Register tasks to run automatically before or after other poetry CLI\ncommands.",
+-      "type": "object"
++      "$ref": "#/definitions/poetry_hooks",
++      "description": "Register ref tasks to run before or after Poetry commands. Values may be\nreference strings or tables with ref task options, including args."
+     },
+     "shell_interpreter": {
+       "anyOf": [
+diff --git a/docs/global_options.rst b/docs/global_options.rst
+index 4b70928..8d954ed 100644
+--- a/docs/global_options.rst
++++ b/docs/global_options.rst
+@@ -27,7 +27,7 @@ The following options can be set for all tasks in a project directly under ``[to
+ **poetry_command** : ``str`` :ref:`📖<Configuring the plugin>`
+   Change the name of the task poe registers with poetry when used as a plugin.
+ 
+-**poetry_hooks** : ``dict[str, str]`` :ref:`📖<Hooking into poetry commands>`
++**poetry_hooks** : ``dict[str, str | dict]`` :ref:`📖<Hooking into poetry commands>`
+   Register tasks to run automatically before or after other poetry CLI commands.
+ 
+ **verbosity** : ``int`` :ref:`📖<Default command verbosity>`
+diff --git a/docs/poetry_plugin.rst b/docs/poetry_plugin.rst
+index 9701a4a..0c881bf 100644
+--- a/docs/poetry_plugin.rst
++++ b/docs/poetry_plugin.rst
+@@ -103,6 +103,53 @@ Namespaced commands like :bash:`poetry env info` can be specified with underscor
+ 
+ All poetry commands are supported in principle.
+ 
++Hooks are :doc:`ref tasks <tasks/task_types/ref>`. Strings are shorthand refs;
++use a table to set task options such as :toml:`env`, :toml:`deps`, or :toml:`args`.
++
++Passing poetry arguments to a hook
++~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
++
++Declare :toml:`args` on the hook to select arguments from the poetry command:
++
++.. code-block:: toml
++
++  [tool.poe.poetry_hooks.post_install]
++  ref = "_report-install"
++  args = [
++    { name = "extras", multiple = true },
++    { name = "skip_root", options = ["--no-root"], type = "boolean" }
++  ]
++
++  [tool.poe.tasks._report-install]
++  expr = "{'extras': extras, 'skip_root': skip_root}"
++
++Running :sh:`poetry install -E docs -E tests --no-root` gives the expression
++``extras = ["docs", "tests"]`` and ``skip_root = True``. Only declared arguments
++explicitly supplied to poetry are forwarded. Omitted arguments use the hook's
++defaults, not poetry's. Hooks without :toml:`args` receive no poetry arguments.
++
++Options match by :sh:`--<name>`, or by :toml:`options` when set. Poetry aliases
++such as :sh:`-E` and :sh:`--extras` are equivalent. Long matches take precedence
++over short matches; the first matching long option in :toml:`options` wins,
++regardless of which options were supplied.
++
++Use :toml:`multiple` for lists and :toml:`type = "boolean"` for flags. Combined groups
++or extras are split like poetry does, so :sh:`--with test,docs` gives two values. Normal
++:doc:`argument options <guides/args_guide>` apply, including defaults and boolean
++flags toggling their default. Positional arguments match by their poetry argument
++name; omitted positionals must come last, and values starting with ``-`` are rejected.
++
++The target inherits typed values. Declaring the same argument on the target
++overrides the inherited value with its own parsed value or default. Values aren't
++automatically appended to its command line. Use argument options and ref
++interpolation to transform them, for example
++:toml:`ref = "prepare ${skip_root:+--skip-root}"`.
++
++.. note::
++  Hook tables require an updated poetry plugin and standalone poe installation;
++  older versions only accept strings. As with other refs, targets with
++  :toml:`use_exec = true` are not supported.
++
+ Known limitations
+ -----------------
+ 
+diff --git a/poethepoet/app.py b/poethepoet/app.py
+index 4a6a4c1..400ab2c 100644
+--- a/poethepoet/app.py
++++ b/poethepoet/app.py
+@@ -11,7 +11,7 @@ from .exceptions import ExecutionError, PoeException
+ from .helpers.eventloop import run_async
+ 
+ if TYPE_CHECKING:
+-    from collections.abc import AsyncIterator, Mapping, Sequence
++    from collections.abc import AsyncIterator, Coroutine, Mapping, Sequence
+ 
+     from .config import PoeConfig
+     from .context import RunContext
+@@ -143,8 +143,26 @@ class PoeThePoet:
+             self.ui.print_version()
+             return 0
+ 
++        return self._invoke(self._call(internal))
++
++    def run_poetry_hook(self, name: str, args: Sequence[str] = ()) -> int:
++        """
++        Run a configured Poetry hook with arguments for its ref task.
++
++        Arguments use Poe syntax, not Poetry's command line syntax. An absent hook
++        returns zero. Hooks are not registered as callable task names.
++        """
++        # Initialize CLI defaults used by execution and error reporting. Hook
++        # arguments go directly to the ref task, not through the CLI parser.
++        self.ui.parse_args(())
++        return self._invoke(self._call(hook=name, hook_args=args))
++
++    def _invoke(self, operation: Coroutine[Any, Any, int]) -> int:
++        """
++        Share cancellation and broken-pipe handling across application entry points.
++        """
+         try:
+-            return run_async(self._call(internal))
++            return run_async(operation)
+         except asyncio.CancelledError:
+             return 1
+         except OSError as error:
+@@ -155,15 +173,29 @@ class PoeThePoet:
+             _discard_stdout()
+             return SIGPIPE_EXIT_STATUS
+ 
+-    async def _call(self, internal: bool = False) -> int:
+-        should_display_help = self.ui["help"] != Ellipsis
++    async def _call(
++        self,
++        internal: bool = False,
++        *,
++        hook: str | None = None,
++        hook_args: Sequence[str] = (),
++    ) -> int:
++        should_display_help = hook is None and self.ui["help"] != Ellipsis
++        # A hook always belongs to the current project, whereas the project_root option
++        # may be set to another one via the environment
++        target_path = self.ui["project_root"] if hook is None else None
+ 
+         try:
+-            await self.config.load(target_path=self.ui["project_root"])
++            await self.config.load(target_path=target_path)
+             self.io.configure(baseline=self.config.verbosity)
+             self.config.validate_groups()
+             for task_spec in self.task_specs.load_all():
+                 task_spec.validate(self.config, self.task_specs)
++            hook_spec = (
++                self.task_specs.get_poetry_hook(hook) if hook is not None else None
++            )
++            if hook_spec is not None:
++                hook_spec.validate(self.config, self.task_specs)
+         except PoeException as error:
+             if should_display_help:
+                 return self._display_help(config_is_valid=False)
+@@ -173,7 +205,21 @@ class PoeThePoet:
+         if should_display_help:
+             return self._display_help()
+ 
+-        task = self.resolve_task(internal)
++        task: PoeTask | None
++        if hook is not None:
++            if hook_spec is None:
++                return 0
++
++            import shlex
++
++            # Run the target from the same directory as if it was called directly, which
++            # for an included task may not be the project directory
++            target_spec = self.task_specs.get(shlex.split(hook_spec.content)[0])
++            task = self._create_task(
++                hook_spec, (hook_spec.name, *hook_args), cwd=target_spec.source.cwd
++            )
++        else:
++            task = self.resolve_task(internal)
+         if not task:
+             return 1
+ 
+@@ -197,9 +243,6 @@ class PoeThePoet:
+         return self._task_specs
+ 
+     def resolve_task(self, allow_hidden: bool = False) -> PoeTask | None:
+-        from .io import PoeIO
+-        from .task.base import TaskContext
+-
+         task = tuple(self.ui["task"])
+         if not task:
+             try:
+@@ -221,10 +264,25 @@ class PoeThePoet:
+             )
+             return None
+ 
+-        task_spec = self.task_specs.get(task_name)
++        return self._create_task(self.task_specs.get(task_name), task)
++
++    def _create_task(
++        self,
++        task_spec: PoeTask.TaskSpec,
++        invocation: tuple[str, ...],
++        cwd: Path | None = None,
++    ) -> PoeTask:
++        """
++        Create a root task with its source configuration and output settings.
++
++        The task runs from the directory of its source config unless given a cwd.
++        """
++        from .io import PoeIO
++        from .task.base import TaskContext
++
+         task_context = TaskContext(
+             config=self.config,
+-            cwd=str(task_spec.source.cwd),
++            cwd=str(cwd or task_spec.source.cwd),
+             specs=self.task_specs,
+             ui=self.ui,
+             io=PoeIO(
+@@ -234,7 +292,7 @@ class PoeThePoet:
+                 ),
+             ),
+         )
+-        return task_spec.create_task(invocation=task, ctx=task_context)
++        return task_spec.create_task(invocation=invocation, ctx=task_context)
+ 
+     async def _run_task(
+         self,
+diff --git a/poethepoet/config/partition.py b/poethepoet/config/partition.py
+index 674c161..55a6ebd 100644
+--- a/poethepoet/config/partition.py
++++ b/poethepoet/config/partition.py
+@@ -324,10 +324,10 @@ class ProjectConfig(ConfigPartition):
+         plugin.
+         """
+ 
+-        poetry_hooks: Mapping[str, str] = EmptyDict
++        poetry_hooks: Mapping[str, str | Mapping[str, Any]] = EmptyDict
+         """
+-        Register tasks to run automatically before or after other poetry CLI
+-        commands.
++        Register ref tasks to run before or after Poetry commands. Values may be
++        reference strings or tables with ref task options, including args.
+         """
+ 
+         shell_interpreter: ShellInterpreter | Sequence[ShellInterpreter] = "posix"
+diff --git a/poethepoet/plugin.py b/poethepoet/plugin.py
+index 2427536..efca535 100644
+--- a/poethepoet/plugin.py
++++ b/poethepoet/plugin.py
+@@ -1,20 +1,30 @@
+ from __future__ import annotations
+ 
+-from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, cast
+ 
+ from cleo.commands.command import Command
+ from cleo.events.console_events import COMMAND, TERMINATE
+ from poetry.console.application import COMMANDS, Application
+ from poetry.plugins.application_plugin import ApplicationPlugin
+ 
+-from .exceptions import PoePluginException
++from .exceptions import PoeException, PoePluginException
+ 
+ if TYPE_CHECKING:
++    from collections.abc import Mapping
++    from typing import Any
++
+     from cleo.events.console_command_event import ConsoleCommandEvent
+     from cleo.events.event_dispatcher import EventDispatcher
+     from cleo.io.io import IO
++    from cleo.io.outputs.stream_output import StreamOutput
+ 
+     from .config import PoeConfig
++    from .task.args import ArgsDef
++
++
++# List options with values that poetry further splits by the given separator, where None
++# means any whitespace, e.g. `--with=test,docs` or `--extras="mysql pgsql"`
++_SPLIT_OPTIONS = {"with": ",", "without": ",", "only": ",", "extras": None}
+ 
+ 
+ class PoeCommand(Command):
+@@ -64,8 +74,8 @@ class PoeCommand(Command):
+ 
+         poe = PoeThePoet(
+             config=poe_config,
+-            output=io.output.stream,
+-            poetry_env_path=poetry_env_path,
++            output=cast("StreamOutput", io.output).stream,
++            poetry_env_path=str(poetry_env_path) if poetry_env_path else None,
+             program_name=f"poetry {cls.command_prefix}",
+             # Suppress global CLI options on poe that don't work as a poetry plugin
+             suppress_args=(
+@@ -210,28 +220,33 @@ class PoetryPlugin(ApplicationPlugin):
+         )
+ 
+     def _register_command_event_handler(
+-        self, application: Application, hooks: dict[str, str], poe_config: PoeConfig
++        self, application: Application, hooks: Mapping[str, Any], poe_config: PoeConfig
+     ):
+         if not hooks:
+             return
++        dispatcher = application.event_dispatcher
++        if dispatcher is None:
++            raise PoePluginException("Poetry's event dispatcher is unavailable")
+ 
+         pre_hooks = {}
+         post_hooks = {}
+-        for key, task_ref in hooks.items():
+-            prefix, command = key.split("_", 1)
++        for key in hooks:
++            prefix, separator, command = key.partition("_")
++            if prefix not in ("pre", "post") or not separator or not command:
++                continue
+             command = command.replace("_", " ")
+             if prefix == "pre":
+-                pre_hooks[command] = task_ref
++                pre_hooks[command] = key
+             if prefix == "post":
+-                post_hooks[command] = task_ref
++                post_hooks[command] = key
+ 
+         if pre_hooks:
+-            application.event_dispatcher.add_listener(
++            dispatcher.add_listener(
+                 COMMAND,
+                 self._get_command_event_handler(pre_hooks, application, poe_config),
+             )
+         if post_hooks:
+-            application.event_dispatcher.add_listener(
++            dispatcher.add_listener(
+                 TERMINATE,
+                 self._get_command_event_handler(post_hooks, application, poe_config),
+             )
+@@ -244,15 +259,27 @@ class PoetryPlugin(ApplicationPlugin):
+             event_name: str,
+             dispatcher: EventDispatcher,
+         ) -> None:
+-            task = hooks.get(event.command.name)
+-            if not task:
++            hook = hooks.get(event.command.name or "")
++            if not hook:
+                 return
+ 
+-            import shlex
+-
+-            task_status = PoeCommand.get_poe(application, event.io, poe_config)(
+-                cli_args=shlex.split(task), internal=True
+-            )
++            if not event.command._ignore_validation_errors:
++                # Cleo ignores any error from parsing the command line until after
++                # COMMAND hooks are run, and stops reading arguments at the first one.
++                # Parse again to raise the error instead of running the hook.
++                event.io.input.bind(event.command.definition)
++
++            poe = PoeCommand.get_poe(application, event.io, poe_config)
++            definition = poe_config._project_config.options.poetry_hooks[hook]
++            try:
++                args = _get_hook_args(
++                    event.io,
++                    definition.get("args") if isinstance(definition, dict) else None,
++                )
++                task_status = poe.run_poetry_hook(hook, args=args)
++            except PoeException as error:
++                poe.io.print_error(f"Error in Poetry hook {hook!r}: {error.msg}")
++                task_status = 1
+ 
+             if task_status:
+                 event.io.write_line(
+@@ -303,7 +330,108 @@ class PoetryPlugin(ApplicationPlugin):
+             return continue_run(self, io)
+ 
+         # Apply the patch
+-        cleo.application.Application._run = _run
++        cleo.application.Application._run = _run  # type: ignore[method-assign]
++
++
++def _get_hook_args(io: IO, args: ArgsDef | None) -> list[str]:
++    """
++    Select explicitly supplied Cleo inputs and re-emit them using the hook's options.
++
++    Cleo's public input properties merge defaults. The private dictionaries retain
++    only supplied values, with short options already resolved to canonical names.
++    Resolve matches before looking at values so spelling and omission cannot change
++    the destination. Long options beat shortcuts; ties follow declaration order.
++    """
++    if not args:
++        return []
++
++    from .task.args import ArgSpec
++
++    specs = list(ArgSpec.parse(args))
++    definition = io.input._definition
++    candidates: list[tuple[int, int, int, str, str]] = []
++    for arg_index, arg in enumerate(specs):
++        if arg.positional:
++            continue
++        for option_index, option in enumerate(arg.options):
++            if option.startswith("--") and definition.has_option(option[2:]):
++                candidates.append((0, arg_index, option_index, option[2:], option))
++            elif option.startswith("-") and definition.has_shortcut(option[1:]):
++                candidates.append(
++                    (
++                        1,
++                        arg_index,
++                        option_index,
++                        definition.shortcut_to_name(option[1:]),
++                        option,
++                    )
++                )
++
++    selected: dict[int, tuple[str, str]] = {}
++    claimed: set[str] = set()
++    for _, arg_index, _, name, option in sorted(candidates):
++        if name not in claimed and arg_index not in selected:
++            selected[arg_index] = (name, option)
++            claimed.add(name)
++
++    positionals: list[str] = []
++    options: list[str] = []
++    omitted_positional: str | None = None
++    for arg_index, arg in enumerate(specs):
++        if arg.positional:
++            if (value := io.input._arguments.get(arg.options[0])) is None:
++                omitted_positional = arg.name
++                continue
++            if omitted_positional is not None:
++                raise PoePluginException(
++                    f"Cannot forward positional argument {arg.name!r} after omitted "
++                    f"argument {omitted_positional!r}; reorder the hook's positional "
++                    "arguments so omitted arguments come last"
++                )
++            if isinstance(value, list) and not arg.multiple:
++                raise PoePluginException(
++                    f"Hook argument {arg.name!r} must declare multiple "
++                    f"to receive {arg.options[0]!r}"
++                )
++            values = [
++                str(item) for item in (value if isinstance(value, list) else [value])
++            ]
++            if any(item.startswith("-") for item in values):
++                raise PoePluginException(
++                    f"Cannot forward a value starting with '-' to positional "
++                    f"hook argument {arg.name!r}"
++                )
++            positionals.extend(values)
++            continue
++        if arg_index not in selected:
++            continue
++        name, option = selected[arg_index]
++        if name not in io.input._options:
++            continue
++        value = io.input._options[name]
++        if definition.option(name).is_flag():
++            options.append(option)
++        elif value is not None:
++            if isinstance(value, list) and not arg.multiple:
++                raise PoePluginException(
++                    f"Hook argument {arg.name!r} must declare multiple "
++                    f"to receive --{name}"
++                )
++            values = value if isinstance(value, list) else [value]
++            if isinstance(value, list) and name in _SPLIT_OPTIONS:
++                values = [
++                    part.strip()
++                    for item in value
++                    for part in item.split(_SPLIT_OPTIONS[name])
++                ]
++            if not values:
++                options.append(option)
++            options.extend(
++                f"{option}={item}" if option.startswith("--") else f"{option}{item}"
++                for item in values
++            )
++
++    return [*positionals, *options]
+ 
+ 
+ def _index_of_first_non_option(tokens: list[str]):
+diff --git a/poethepoet/schema/fragments.py b/poethepoet/schema/fragments.py
+index 59a8d64..218390f 100644
+--- a/poethepoet/schema/fragments.py
++++ b/poethepoet/schema/fragments.py
+@@ -13,6 +13,23 @@ if TYPE_CHECKING:
+     from .context import SchemaContext
+ 
+ 
++def poetry_hooks_schema(ctx: SchemaContext) -> dict:
++    """
++    Hooks are ref tasks with a separate namespace and a string shorthand.
++    """
++    result = {
++        "type": "object",
++        "additionalProperties": {
++            "anyOf": [
++                {"type": "string", "pattern": r"\S"},
++                {"$ref": "#/definitions/ref_task"},
++            ]
++        },
++    }
++    ctx.register("poetry_hooks", result)
++    return result
++
++
+ def task_def_schema(ctx: SchemaContext) -> dict:
+     """
+     Build the task_def union — every accepted shape for "a task" in
+diff --git a/poethepoet/schema/generator.py b/poethepoet/schema/generator.py
+index 77205d6..a23100a 100644
+--- a/poethepoet/schema/generator.py
++++ b/poethepoet/schema/generator.py
+@@ -24,6 +24,7 @@ _ROOT_PROPERTY_REFS: dict[str, str] = {
+     "tasks": "tasks_map",
+     "groups": "groups_map",
+     "include_script": "include_script",
++    "poetry_hooks": "poetry_hooks",
+ }
+ 
+ 
+@@ -66,6 +67,7 @@ def build_schema() -> dict:
+         executor_option_schema,
+         groups_map_schema,
+         include_script_schema,
++        poetry_hooks_schema,
+         task_def_schema,
+         task_def_with_case_schema,
+         tasks_map_schema,
+@@ -86,6 +88,7 @@ def build_schema() -> dict:
+     tasks_map_schema(ctx)
+     groups_map_schema(ctx)
+     include_script_schema(ctx)
++    poetry_hooks_schema(ctx)
+ 
+     # Apply the $ref swaps inside each task variant: env, envfile,
+     # executor, args.
+diff --git a/poethepoet/skills/poethepoet/references/task-types.md b/poethepoet/skills/poethepoet/references/task-types.md
+index 6e9ef66..8b316e3 100644
+--- a/poethepoet/skills/poethepoet/references/task-types.md
++++ b/poethepoet/skills/poethepoet/references/task-types.md
+@@ -245,6 +245,38 @@ args = [{ name = "_target", positional = true, default = "" }]
+ 
+ ---
+ 
++## Poetry command hooks
++
++With Poe installed as a Poetry plugin, configure `pre_<command>` or
++`post_<command>` hooks under `tool.poe.poetry_hooks`. Strings are shorthand refs,
++such as `post_install = "setup"`. Tables support normal ref options, including
++`args`, `env`, and `deps`.
++
++```toml
++[tool.poe.poetry_hooks.post_install]
++ref = "_report-install"
++args = [{ name = "extras", multiple = true }]
++
++[tool.poe.tasks._report-install]
++expr = "extras"
++```
++
++Here, `poetry install -E docs` or `poetry install --extras docs` gives the
++expression `extras = ["docs"]`.
++
++Declare `args` on the **hook** to select matching Poetry options. Only explicitly
++supplied values are forwarded; omitted values use hook defaults, not Poetry's.
++Without `args`, nothing is forwarded. Use `options` to map a different name,
++`multiple` for lists, and `type = "boolean"` for flags.
++
++The target inherits typed values; reference them in its body. Don't redeclare the
++same arguments there unless you intend to override them. Values aren't
++automatically appended to its command line.
++Use argument options (such as `default` or `true_string`) and `${...}` expansion
++in the `ref` string to transform values or build arguments for the target task.
++
++---
++
+ ## switch — Conditional Execution
+ 
+ Runs different sub-tasks based on a control value. The control task runs first; its output selects the branch.
+diff --git a/poethepoet/task/base.py b/poethepoet/task/base.py
+index dcebb1d..3302fb8 100644
+--- a/poethepoet/task/base.py
++++ b/poethepoet/task/base.py
+@@ -124,9 +124,27 @@ class TaskSpecFactory:
+     def load_all(self):
+         for task_name in self.config.get_tasks().keys():
+             self.load(task_name)
+-
+         return self
+ 
++    def get_poetry_hook(self, name: str) -> PoeTask.TaskSpec | None:
++        """
++        Resolve a hook as an anonymous ref task, outside the named task registry.
++        """
++        source = self.config._project_config
++        if (definition := source.options.poetry_hooks.get(name)) is None:
++            return None
++        label = f"poetry_hooks.{name}"
++        definition = {"ref": definition} if isinstance(definition, str) else definition
++        if "ref" not in definition:
++            raise ConfigValidationError(
++                "A poetry hook must be a ref task: use a task reference string "
++                "or a table with a 'ref' key",
++                task_name=label,
++            )
++        spec = self.create(label, "ref", definition, source=source)
++        spec.is_anonymous = True
++        return spec
++
+     def load(self, task_name: str):
+         task = self.config.lookup_task(task_name)
+         if task is None:
+@@ -302,6 +320,7 @@ class PoeTask(metaclass=MetaPoeTask):
+         source: ConfigPartition
+         parent: PoeTask.TaskSpec | None = None
+         group: GroupConfig | None = None
++        is_anonymous: bool = False
+ 
+         def __init__(
+             self,
+@@ -412,7 +431,11 @@ class PoeTask(metaclass=MetaPoeTask):
+             """
+             Perform validations on this TaskSpec that apply to all task types
+             """
+-            if not self.parent and not _TASK_NAME_PATTERN.match(self.name):
++            if (
++                not self.parent
++                and not self.is_anonymous
++                and not _TASK_NAME_PATTERN.match(self.name)
++            ):
+                 raise ConfigValidationError(
+                     "Task names must start with a letter or underscore and contain "
+                     "only alphanumeric characters, colon, underscore, dash, or plus."
+diff --git a/poethepoet/task/ref.py b/poethepoet/task/ref.py
+index b5727e3..3fbda01 100644
+--- a/poethepoet/task/ref.py
++++ b/poethepoet/task/ref.py
+@@ -3,7 +3,7 @@ from __future__ import annotations
+ import shlex
+ from typing import TYPE_CHECKING, Any
+ 
+-from ..exceptions import ConfigValidationError, ExecutionError
++from ..exceptions import ConfigValidationError, ExecutionError, PoeException
+ from .base import PoeTask, TaskContext
+ 
+ if TYPE_CHECKING:
+@@ -153,11 +153,18 @@ class RefTask(PoeTask):
+ 
+         extra_args = self._parse_and_register_args(env)
+ 
+-        expanded_content = env.fill_template(self._parse_content())
+-        invocation_tokens = tuple(
+-            env.fill_template(token)
+-            for token in self._split_invocation(expanded_content)
+-        )
++        from ..helpers.parse.core import ParseError
++
++        try:
++            expanded_content = env.fill_template(self._parse_content())
++            invocation_tokens = tuple(
++                env.fill_template(token)
++                for token in self._split_invocation(expanded_content)
++            )
++        except ParseError as error:
++            raise PoeException(
++                f"Couldn't parse content of task {self.name!r}", error
++            ) from None
+         if self._content_uses_extra_args():
+             ref_invocation = invocation_tokens
+         else:
+diff --git a/tests/conftest.py b/tests/conftest.py
+index f7f25cd..99d5dd9 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -324,6 +324,7 @@ def run_poe(capfd, projects):
+         config_name=None,
+         program_name="poe",
+         env: Mapping[str, str] | None = None,
++        poetry_hook: str | None = None,
+     ) -> PoeTestRunResult:
+         cwd = projects.get(project, cwd)
+         output_capture = StringIO()
+@@ -337,7 +338,11 @@ def run_poe(capfd, projects):
+                 program_name=program_name,
+                 env=run_env,
+             )
+-            result_code = poe(run_args)
++            result_code = (
++                poe.run_poetry_hook(poetry_hook, args=run_args)
++                if poetry_hook is not None
++                else poe(run_args)
++            )
+         output_capture.seek(0)
+         captured_out, captured_err = capfd.readouterr()
+         return PoeTestRunResult(
+diff --git a/tests/schema/fixtures/invalid/poetry_hook_empty_ref.toml b/tests/schema/fixtures/invalid/poetry_hook_empty_ref.toml
+new file mode 100644
+index 0000000..7e7ccc3
+--- /dev/null
++++ b/tests/schema/fixtures/invalid/poetry_hook_empty_ref.toml
+@@ -0,0 +1,3 @@
++# expected_error: Ref task content must name a task to run
++[tool.poe.poetry_hooks.pre_build]
++ref = " "
+diff --git a/tests/schema/fixtures/invalid/poetry_hook_executor.toml b/tests/schema/fixtures/invalid/poetry_hook_executor.toml
+new file mode 100644
+index 0000000..92ed30b
+--- /dev/null
++++ b/tests/schema/fixtures/invalid/poetry_hook_executor.toml
+@@ -0,0 +1,6 @@
++# expected_error: cannot be set on a ref
++[tool.poe.poetry_hooks.pre_build]
++ref = "build"
++executor = "simple"
++[tool.poe.tasks]
++build = "echo build"
+diff --git a/tests/schema/fixtures/invalid/poetry_hook_not_ref.toml b/tests/schema/fixtures/invalid/poetry_hook_not_ref.toml
+new file mode 100644
+index 0000000..cb30e89
+--- /dev/null
++++ b/tests/schema/fixtures/invalid/poetry_hook_not_ref.toml
+@@ -0,0 +1,3 @@
++# expected_error: A poetry hook must be a ref task
++[tool.poe.poetry_hooks.pre_build]
++cmd = "echo build"
+diff --git a/tests/schema/fixtures/invalid/ref_whitespace_content.toml b/tests/schema/fixtures/invalid/ref_whitespace_content.toml
+new file mode 100644
+index 0000000..3a51080
+--- /dev/null
++++ b/tests/schema/fixtures/invalid/ref_whitespace_content.toml
+@@ -0,0 +1,3 @@
++# expected_error: Ref task content must name a task to run
++[tool.poe.tasks.whitespace]
++ref = " "
+diff --git a/tests/schema/test_invalid_corpus.py b/tests/schema/test_invalid_corpus.py
+index e1b4bb8..12be5a3 100644
+--- a/tests/schema/test_invalid_corpus.py
++++ b/tests/schema/test_invalid_corpus.py
+@@ -7,8 +7,8 @@ schema is too lax.
+ Each fixture file's first line is `# expected_error: <substring>` —
+ the runtime's ConfigValidationError message must contain that substring.
+ 
+-The runtime check runs the same flow as ``PoeThePoet._call`` (config
+-load + ``task_spec.validate``), so it covers both options-level errors
++The runtime check validates config, named tasks, and each hook as if selected
++by ``PoeThePoet._call``, so it covers both options-level errors
+ caught by ``PoeOptions.parse`` and task-level errors caught by
+ ``TaskSpec._task_validations`` (e.g. content+option restrictions).
+ """
+@@ -51,9 +51,8 @@ def _discover_invalid_fixtures() -> list[tuple[str, Path, str]]:
+ 
+ def _run_runtime_validation(fixture_path: Path, tmp_path: Path) -> None:
+     """
+-    Mirror PoeThePoet._call's load-and-validate flow against the fixture.
+-    Raises ConfigValidationError if either config load or
+-    task_spec.validate rejects the config.
++    Validate the fixture's config, named tasks, and hook definitions.
++    Raises ConfigValidationError if config loading or task validation fails.
+     """
+     pyproject = tmp_path / "pyproject.toml"
+     pyproject.write_bytes(fixture_path.read_bytes())
+@@ -65,6 +64,11 @@ def _run_runtime_validation(fixture_path: Path, tmp_path: Path) -> None:
+         poe.config.validate_groups()
+         for task_spec in poe.task_specs.load_all():
+             task_spec.validate(poe.config, poe.task_specs)
++        # Hook definitions are validated when selected, separately from named tasks.
++        for hook_name in poe.config._project_config.options.poetry_hooks:
++            hook_spec = poe.task_specs.get_poetry_hook(hook_name)
++            assert hook_spec is not None
++            hook_spec.validate(poe.config, poe.task_specs)
+ 
+     asyncio.run(load_and_validate())
+ 
+diff --git a/tests/schema/test_smoke.py b/tests/schema/test_smoke.py
+index 8095263..a795f2e 100644
+--- a/tests/schema/test_smoke.py
++++ b/tests/schema/test_smoke.py
+@@ -16,6 +16,33 @@ def test_package_imports() -> None:
+     assert callable(build_schema)
+ 
+ 
++def test_schema_accepts_poetry_hook_strings_and_ref_options():
++    """
++    Hook tables share ref options, including argument and dependency definitions.
++    """
++    from jsonschema import Draft7Validator
++
++    Draft7Validator(build_schema()).validate(
++        {
++            "poetry_hooks": {
++                "pre_build": "report --fixed=value",
++                "before_build": "report",
++                "pre_other_plugin_command": "report",
++                "post_install": {
++                    "ref": "report",
++                    "args": [{"name": "extras", "multiple": True}],
++                    "deps": ["prepare"],
++                    "uses": {"VALUE": "prepare"},
++                    "uses_env": ["prepare"],
++                    "env": {"STAGE": "install"},
++                    "ignore_fail": True,
++                },
++            },
++            "tasks": {"report": "echo report", "prepare": "echo prepared"},
++        }
++    )
++
++
+ def test_package_submodules_importable() -> None:
+     # These are the submodules subsequent tasks will populate.
+     import poethepoet.schema.context
+diff --git a/tests/test_poetry_hooks.py b/tests/test_poetry_hooks.py
+new file mode 100644
+index 0000000..42cdb58
+--- /dev/null
++++ b/tests/test_poetry_hooks.py
+@@ -0,0 +1,402 @@
++import pytest
++
++
++def test_string_hook_forwards_fixed_and_runtime_arguments(temp_pyproject, run_poe):
++    project = temp_pyproject("""
++        [tool.poe]
++        default_task_type = "shell"
++        [tool.poe.poetry_hooks]
++        pre_build = "_report 'fixed value'"
++        [tool.poe.tasks._report]
++        cmd = "poe_test_echo"
++    """)
++    result = run_poe("runtime", cwd=project, poetry_hook="pre_build")
++    assert result.code == 0
++    assert result.stdout == "fixed value runtime\n"
++
++
++@pytest.mark.parametrize(
++    ("target_args", "expected"),
++    [("", "['one', 'two']"), ('args = [{name="extras", multiple=true}]', "[]")],
++)
++def test_hook_uses_normal_ref_argument_inheritance(
++    temp_pyproject, run_poe, target_args, expected
++):
++    project = temp_pyproject(f"""
++        [tool.poe.poetry_hooks.post_install]
++        ref = "report"
++        args = [{{name="extras", multiple=true}}]
++        [tool.poe.tasks.report]
++        expr = "extras"
++        {target_args}
++    """)
++    result = run_poe("--extras", "one", "two", cwd=project, poetry_hook="post_install")
++    assert result.code == 0
++    assert result.stdout == expected + "\n"
++
++
++@pytest.mark.parametrize(
++    ("arguments", "expected"),
++    [
++        ([], "['local', True]"),
++        (["--output=explicit", "--quiet"], "['explicit', False]"),
++    ],
++)
++def test_hook_defaults_and_boolean_flags(temp_pyproject, run_poe, arguments, expected):
++    project = temp_pyproject("""
++        [tool.poe.poetry_hooks.pre_build]
++        ref = "report"
++        env = {OUTPUT = "local", QUIET = "true"}
++        args = [
++            {name="output", default="${OUTPUT}"},
++            {name="quiet", type="boolean", default="${QUIET}"}
++        ]
++        [tool.poe.tasks.report]
++        expr = "[output, quiet]"
++    """)
++    result = run_poe(*arguments, cwd=project, poetry_hook="pre_build")
++    assert result.code == 0
++    assert result.stdout == expected + "\n"
++
++
++def test_hook_runs_dependencies_and_inherits_environment(temp_pyproject, run_poe):
++    project = temp_pyproject("""
++        [tool.poe.poetry_hooks.pre_build]
++        ref = "report"
++        deps = ["prepare"]
++        uses = {CAPTURED = "capture"}
++        uses_env = ["environment"]
++        env = {LOCAL = "local"}
++        envfile = ".env"
++        [tool.poe.tasks]
++        prepare.cmd = "poe_test_echo prepare"
++        capture.cmd = "poe_test_echo captured"
++        environment.cmd = "poe_test_echo FROM_DEP=dependency"
++        report.cmd = "poe_test_echo $CAPTURED $FROM_DEP $LOCAL $FROM_FILE"
++    """)
++    (project / ".env").write_text("FROM_FILE=file\n")
++    result = run_poe(cwd=project, poetry_hook="pre_build")
++    assert result.code == 0
++    assert result.stdout == "prepare\ncaptured dependency local file\n"
++
++
++@pytest.mark.parametrize(("ignore_fail", "expected"), [(False, 7), (True, 0)])
++def test_hook_failure_policy(temp_pyproject, run_poe, ignore_fail, expected):
++    project = temp_pyproject(f"""
++        [tool.poe.poetry_hooks.pre_build]
++        ref = "fail"
++        ignore_fail = {str(ignore_fail).lower()}
++        [tool.poe.tasks.fail]
++        cmd = "poe_test_fail 0 7"
++    """)
++    result = run_poe(cwd=project, poetry_hook="pre_build")
++    assert result.code == expected
++
++
++def test_absent_hook_is_noop_and_hook_names_do_not_leak(temp_pyproject, run_poe):
++    project = temp_pyproject("""
++        [tool.poe.poetry_hooks]
++        pre_build = "pre_build"
++        [tool.poe.tasks]
++        pre_build.cmd = "poe_test_echo user-task"
++    """)
++    assert run_poe(cwd=project, poetry_hook="post_build").code == 0
++    result = run_poe(cwd=project, poetry_hook="pre_build")
++    assert result.code == 0
++    assert result.stdout == "user-task\n"
++    help_result = run_poe("--help", cwd=project)
++    assert "poetry_hooks." not in help_result.capture
++    assert run_poe("poetry_hooks.pre_build", cwd=project).code == 1
++
++
++def test_hook_runs_for_its_own_project_despite_project_dir_env_var(
++    temp_pyproject, run_poe, projects
++):
++    project = temp_pyproject("""
++        [tool.poe.poetry_hooks]
++        pre_publish = "check"
++        [tool.poe.tasks.check]
++        cmd = "poe_test_fail 0 3"
++    """)
++    result = run_poe(
++        cwd=project,
++        poetry_hook="pre_publish",
++        env={"POE_PROJECT_DIR": str(projects["example"])},
++    )
++    assert result.code == 3
++
++
++@pytest.mark.parametrize(
++    ("hook_options", "expected"),
++    [("", "included"), ('cwd = "elsewhere"', "elsewhere")],
++)
++def test_hook_working_directory_for_included_task(
++    temp_pyproject, run_poe, hook_options, expected
++):
++    project = temp_pyproject(f"""
++        [tool.poe]
++        include = [{{path = "included/tasks.toml", cwd = "included"}}]
++        [tool.poe.poetry_hooks.pre_build]
++        ref = "report"
++        {hook_options}
++    """)
++    (project / "elsewhere").mkdir()
++    (project / "included").mkdir()
++    (project / "included" / "tasks.toml").write_text("""
++        [tool.poe.tasks.report]
++        imports = ["os"]
++        expr = "os.path.basename(os.getcwd())"
++    """)
++    result = run_poe(cwd=project, poetry_hook="pre_build")
++    assert result.code == 0
++    assert result.stdout == f"{expected}\n"
++
++
++@pytest.mark.parametrize(
++    ("definition", "error"),
++    [
++        ('{cmd="echo nope"}', "A poetry hook must be a ref task"),
++        ("{ref=123}", "Content for RefTask must be a str"),
++        ('{ref="report", executor="simple"}', "cannot be set on a ref"),
++        ('{ref="missing"}', "unknown task"),
++        ('" "', "Ref task content must name a task to run"),
++        ('''"report 'unclosed"''', "No closing quotation"),
++    ],
++)
++def test_invalid_hooks_report_config_errors(temp_pyproject, run_poe, definition, error):
++    project = temp_pyproject(f"""
++        [tool.poe.poetry_hooks]
++        pre_build = {definition}
++        [tool.poe.tasks]
++        report.cmd = "poe_test_echo"
++    """)
++    result = run_poe(cwd=project, poetry_hook="pre_build")
++    assert result.code == 1
++    assert error in result.capture
++
++
++def test_only_the_selected_hook_is_validated(temp_pyproject, run_poe):
++    project = temp_pyproject("""
++        [tool.poe.poetry_hooks]
++        pre_build = "report"
++        pre_unknown_command = "missing"
++        post_install = {cmd="not a ref"}
++        [tool.poe.tasks.report]
++        cmd = "poe_test_echo report"
++    """)
++    for result in (
++        run_poe("report", cwd=project),
++        run_poe(cwd=project, poetry_hook="pre_build"),
++    ):
++        assert result.code == 0
++        assert result.stdout == "report\n"
++    assert run_poe(cwd=project, poetry_hook="pre_unknown_command").code == 1
++    assert run_poe(cwd=project, poetry_hook="post_install").code == 1
++
++
++def test_hook_transforms_args_into_target_options(temp_pyproject, run_poe):
++    project = temp_pyproject("""
++        [tool.poe.poetry_hooks.pre_build]
++        ref = "report '${output}' ${quiet}"
++        args = [
++            {name="output", default="local build"},
++            {name="quiet", type="boolean", true_string="--silent"}
++        ]
++        [tool.poe.tasks.report]
++        expr = "[destination, silent]"
++        args = [{name="destination", positional=true}, {name="silent", type="boolean"}]
++    """)
++    result = run_poe("--quiet", cwd=project, poetry_hook="pre_build")
++    assert result.code == 0
++    assert result.stdout == "['local build', True]\n"
++
++
++@pytest.mark.slow
++def test_real_poetry_ignores_unmatched_hooks(run_poetry_2, temp_pyproject):
++    project = temp_pyproject("""
++        [tool.poetry]
++        name = "unmatched-hooks"
++        version = "0.1.0"
++        description = ""
++        authors = []
++        [tool.poetry.dependencies]
++        python = ">=3.11"
++        [tool.poe]
++        executor = "simple"
++        [tool.poe.poetry_hooks]
++        pre_version = "report"
++        before_version = "missing"
++        pre_unknown_command = "missing"
++        post_install = {cmd="not a ref"}
++        [tool.poe.tasks.report]
++        expr = "'selected-hook'"
++    """)
++    result = run_poetry_2(["version", "--short"], cwd=project)
++    assert result.code == 0, result
++    assert "selected-hook\n" in result.stdout
++    assert result.stdout.endswith("0.1.0\n")
++    assert result.stderr == ""
++
++
++@pytest.mark.slow
++@pytest.mark.parametrize("runner", ["run_poetry_1", "run_poetry_2"])
++@pytest.mark.parametrize("hook", ["pre_version", "post_version"])
++def test_real_poetry_hook_receives_selected_arguments(
++    request, runner, hook, temp_pyproject
++):
++    run_poetry = request.getfixturevalue(runner)
++    project = temp_pyproject(f"""
++        [tool.poetry]
++        name = "hook-test"
++        version = "0.1.0"
++        description = ""
++        authors = []
++        [tool.poetry.dependencies]
++        python = ">=3.11"
++        [tool.poe]
++        executor = "simple"
++        [tool.poe.poetry_hooks.{hook}]
++        ref = "report"
++        args = [{{name="version", positional=true}}, {{name="dry-run", type="boolean"}}]
++        [tool.poe.tasks.report]
++        expr = "[version, dry_run]"
++    """)
++    result = run_poetry(["version", "1.2.3", "--dry-run"], cwd=project)
++    assert result.code == 0, result
++    assert "['1.2.3', True]\n" in result.stdout
++    assert "Bumping version" in result.stdout
++    assert (
++        result.stdout.index("['1.2.3'") < result.stdout.index("Bumping version")
++    ) == (hook == "pre_version")
++
++
++@pytest.mark.slow
++@pytest.mark.parametrize("hook", ["pre_version", "post_version"])
++def test_real_poetry_hook_failure_stops_command(run_poetry_2, hook, temp_pyproject):
++    import tomllib
++
++    project = temp_pyproject(f"""
++        [tool.poetry]
++        name = "hook-failure"
++        version = "0.1.0"
++        description = ""
++        authors = []
++        [tool.poetry.dependencies]
++        python = ">=3.11"
++        [tool.poe]
++        executor = "simple"
++        [tool.poe.poetry_hooks]
++        {hook} = "fail"
++        [tool.poe.tasks.fail]
++        cmd = "python -c 'import sys; sys.exit(7)'"
++    """)
++    result = run_poetry_2(["version", "1.2.3"], cwd=project)
++    assert result.code == 7, result
++    assert "Cancelling command due to failed hook task" in result.stdout
++    version = tomllib.loads((project / "pyproject.toml").read_text())["tool"]["poetry"][
++        "version"
++    ]
++    assert version == ("0.1.0" if hook == "pre_version" else "1.2.3")
++
++
++@pytest.mark.slow
++@pytest.mark.parametrize(
++    ("arguments", "multiple", "expected"),
++    [
++        ([], True, "[[], False]"),
++        (["-Edocs", "--extras=tests", "--no-root"], True, "[['docs', 'tests'], True]"),
++        (["--extras=docs tests"], True, "[['docs', 'tests'], False]"),
++        (["-Edocs"], False, None),
++    ],
++)
++def test_real_install_hook_filters_args_and_reports_mapping_errors(
++    run_poetry_2, temp_pyproject, arguments, multiple, expected
++):
++    project = temp_pyproject(f"""
++        [tool.poetry]
++        name = "hook-install"
++        version = "0.1.0"
++        description = ""
++        authors = []
++        package-mode = false
++        [tool.poetry.dependencies]
++        python = ">=3.11"
++        [tool.poetry.extras]
++        docs = []
++        tests = []
++        [tool.poe]
++        executor = "simple"
++        [tool.poe.poetry_hooks.pre_install]
++        ref = "report"
++        args = [
++            {{name="extras", multiple={str(multiple).lower()}}},
++            {{name="skip_root", options=["--no-root"], type="boolean"}}
++        ]
++        [tool.poe.tasks.report]
++        expr = "[extras, skip_root]"
++    """)
++    result = run_poetry_2(["install", "--dry-run", *arguments], cwd=project)
++    if expected is not None:
++        assert result.code == 0, result
++        assert expected + "\n" in result.stdout
++    else:
++        assert result.code == 1, result
++        assert "must declare multiple" in result.stdout
++        assert "Cancelling command due to failed hook task" in result.stdout
++        assert "Traceback" not in result.stderr
++
++
++@pytest.mark.slow
++@pytest.mark.parametrize("runner", ["run_poetry_1", "run_poetry_2"])
++def test_real_poetry_hooks_do_not_run_for_invalid_command(
++    request, runner, temp_pyproject
++):
++    run_poetry = request.getfixturevalue(runner)
++    project = temp_pyproject("""
++        [tool.poetry]
++        name = "hook-invalid"
++        version = "0.1.0"
++        description = ""
++        authors = []
++        [tool.poetry.dependencies]
++        python = ">=3.11"
++        [tool.poe]
++        executor = "simple"
++        [tool.poe.poetry_hooks]
++        pre_version = "report"
++        post_version = "report"
++        [tool.poe.tasks.report]
++        expr = "'hook was run'"
++    """)
++    result = run_poetry(["version", "1.2.3", "--bogus", "--dry-run"], cwd=project)
++    assert result.code == 1, result
++    assert "hook was run" not in result.stdout
++    assert 'The option "--bogus" does not exist' in result.stderr
++
++
++@pytest.mark.slow
++def test_real_poetry_hook_for_poe_command_with_task_options(
++    run_poetry_2, temp_pyproject
++):
++    project = temp_pyproject("""
++        [tool.poetry]
++        name = "hook-poe"
++        version = "0.1.0"
++        description = ""
++        authors = []
++        [tool.poetry.dependencies]
++        python = ">=3.11"
++        [tool.poe]
++        executor = "simple"
++        [tool.poe.poetry_hooks]
++        pre_poe_greet = "report"
++        [tool.poe.tasks.report]
++        expr = "'hook was run'"
++        [tool.poe.tasks.greet]
++        args = ["name"]
++        expr = "name"
++    """)
++    result = run_poetry_2(["poe", "greet", "--name=nat"], cwd=project)
++    assert result.code == 0, result
++    assert "hook was run\n" in result.stdout
++    assert result.stdout.endswith("nat\n")
+diff --git a/tests/test_poetry_hooks_args.py b/tests/test_poetry_hooks_args.py
+new file mode 100644
+index 0000000..5a9c475
+--- /dev/null
++++ b/tests/test_poetry_hooks_args.py
+@@ -0,0 +1,148 @@
++import pytest
++
++
++@pytest.fixture
++def select_hook_args():
++    """
++    Exercise Cleo parsing when the optional plugin dependencies are installed.
++    """
++    pytest.importorskip("poetry.console.application")
++    from cleo.io.inputs.argument import Argument
++    from cleo.io.inputs.argv_input import ArgvInput
++    from cleo.io.inputs.definition import Definition
++    from cleo.io.inputs.option import Option
++    from cleo.io.io import IO
++    from cleo.io.outputs.buffered_output import BufferedOutput
++
++    from poethepoet.plugin import _get_hook_args
++
++    definition = Definition(
++        [
++            Argument("command"),
++            Argument("version", required=False, default="cleo-version"),
++            Option("extras", "E", flag=False, is_list=True),
++            Option("with", flag=False, is_list=True),
++            Option("config-settings", "c", flag=False, is_list=True),
++            Option("output", "o", flag=False, default="dist"),
++            Option("quiet", "q", flag=True),
++        ]
++    )
++
++    def select(tokens, args):
++        cli_input = ArgvInput(["poetry", "install", *tokens])
++        cli_input.bind(definition)
++        cli_input.validate()
++        return _get_hook_args(IO(cli_input, BufferedOutput(), BufferedOutput()), args)
++
++    return select
++
++
++@pytest.mark.parametrize("tokens", [["-E", "one"], ["--extras=one"], ["-Eone"]])
++def test_aliases_select_long_option_argument(select_hook_args, tokens):
++    args = [
++        {"name": "short", "options": ["-E"], "multiple": True},
++        {"name": "extras", "multiple": True},
++    ]
++    assert select_hook_args(tokens, args) == ["--extras=one"]
++
++
++def test_explicit_options_replace_implicit_name(select_hook_args):
++    args = [{"name": "extras", "options": ["--with"], "multiple": True}]
++    assert select_hook_args(["-E", "ignored", "--with=dev"], args) == ["--with=dev"]
++    assert select_hook_args(["-E", "ignored"], args) == []
++
++
++def test_long_option_order_is_resolved_before_presence(select_hook_args):
++    args = [{"name": "groups", "options": ["--with", "--extras"], "multiple": True}]
++    assert select_hook_args(["-E", "ignored", "--with=dev"], args) == ["--with=dev"]
++    assert select_hook_args(["-E", "ignored"], args) == []
++
++
++def test_short_option_fallback_and_clustered_flags(select_hook_args):
++    args = [
++        {"name": "extras", "options": ["-E"], "multiple": True},
++        {"name": "quiet", "type": "boolean"},
++    ]
++    assert select_hook_args(["-qEone", "--extras=two"], args) == [
++        "-Eone",
++        "-Etwo",
++        "--quiet",
++    ]
++
++
++def test_only_supplied_declared_values_are_forwarded(select_hook_args):
++    args = [
++        {"name": "version", "positional": True},
++        {"name": "output", "default": "hook-output"},
++        {"name": "quiet", "type": "boolean"},
++    ]
++    assert select_hook_args([], args) == []
++    assert select_hook_args(["-E", "ignored", "-o", "dist", "cleo-version"], args) == [
++        "cleo-version",
++        "--output=dist",
++    ]
++    assert select_hook_args(["-q"], None) == []
++
++
++def test_combined_values_are_split_like_poetry_does(select_hook_args):
++    args = [
++        {"name": "groups", "options": ["--with"], "multiple": True},
++        {"name": "extras", "multiple": True},
++    ]
++    tokens = ["--with=dev, test", "--with=docs", "--extras=one two", "-E", "three,four"]
++    assert select_hook_args(tokens, args) == [
++        "--with=dev",
++        "--with=test",
++        "--with=docs",
++        "--extras=one",
++        "--extras=two",
++        "--extras=three,four",
++    ]
++
++
++def test_forwarded_values_survive_hook_parsing(
++    select_hook_args, temp_pyproject, run_poe
++):
++    args = [{"name": "config-settings", "multiple": True}, {"name": "output"}]
++    forwarded = select_hook_args(
++        ["-c", "two words", "--config-settings=-leading", "-c", "", "--output="], args
++    )
++    project = temp_pyproject("""
++        [tool.poe.poetry_hooks.post_install]
++        ref = "report"
++        args = [{name="config-settings", multiple=true}, {name="output"}]
++        [tool.poe.tasks.report]
++        expr = "[config_settings, output]"
++    """)
++    result = run_poe(*forwarded, cwd=project, poetry_hook="post_install")
++    assert result.code == 0
++    assert result.stdout == "[['two words', '-leading', ''], '']\n"
++
++
++def test_list_requires_multiple_declaration(select_hook_args):
++    from poethepoet.exceptions import PoePluginException
++
++    with pytest.raises(PoePluginException, match="must declare multiple"):
++        select_hook_args(["-E", "one"], [{"name": "extras"}])
++
++
++def test_omitted_positionals_cannot_shift_later_values(select_hook_args):
++    from poethepoet.exceptions import PoePluginException
++
++    args = [
++        {"name": "unmatched", "positional": True, "default": "default"},
++        {"name": "version", "positional": True},
++    ]
++    with pytest.raises(PoePluginException, match="after omitted argument 'unmatched'"):
++        select_hook_args(["1.2.3"], args)
++
++
++def test_positional_values_cannot_become_flags(select_hook_args):
++    from poethepoet.exceptions import PoePluginException
++
++    args = [
++        {"name": "version", "positional": True},
++        {"name": "quiet", "type": "boolean"},
++    ]
++    with pytest.raises(PoePluginException, match="value starting with '-'"):
++        select_hook_args(["--", "--quiet"], args)
+diff --git a/tests/test_ref_task.py b/tests/test_ref_task.py
+index 5277c8e..1e2c22d 100644
+--- a/tests/test_ref_task.py
++++ b/tests/test_ref_task.py
+@@ -579,3 +579,21 @@ def test_env_output_of_ref_can_be_used(temp_pyproject, run_poe):
+     result = run_poe("consumer", cwd=project_path)
+     assert result.code == 0, result.capture
+     assert result.stdout == "got bar\n"
++
++
++@pytest.mark.parametrize(
++    "content", ["target '${1}'", "target ${VALUE}"], ids=["content", "variable"]
++)
++def test_ref_reports_malformed_parameter_expansion(temp_pyproject, run_poe, content):
++    project_path = temp_pyproject(f"""
++        [tool.poe.tasks.target]
++        cmd = "poe_test_echo target"
++
++        [tool.poe.tasks.r]
++        ref = "{content}"
++        """)
++    result = run_poe("r", cwd=project_path, env={"VALUE": "${1}"})
++    assert result.code == 1
++    assert "Error: Couldn't parse content of task 'r'\n" in result.capture
++    assert "Bad substitution" in result.capture
++    assert result.stdout == ""
